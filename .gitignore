@@ -1,0 +1,14 @@
+# dados e resultados (grandes ou pessoais) : à partilhar à parte (Drive)
+dados/*.npz
+base.npz
+base_*.npz
+*.pt
+models/
+figuras/*.png
+
+# Python / ambiente
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+Claude outputs/
