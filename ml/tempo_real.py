@@ -2,7 +2,8 @@
 
 JanelaTempoReal : reproduit EXACTEMENT, en continu, ce que montar_base.py a fait pour fabriquer la base d'entraînement
     (mêmes dérivations, même dsp.RealtimeProcessor avec le même passe-haut EOG, mêmes fenêtres de 250 échantillons, même
-    spectrogramme, même normalisation). Si le prétraitement diffère de l'entraînement, le réseau reçoit des données qu'il n'a
+    spectrogramme, même normalisation par le repos, et même prétraitement CAUSAL de l'EOG : dérive, échelle, voie H cassée ;
+    classe PretraitementCausal de normalisation.py, la même que dans le notebook). Si le prétraitement diffère de l'entraînement, le réseau reçoit des données qu'il n'a
     jamais vues : c'est la première cause d'un modèle « qui marche dans le notebook mais pas en vrai ».
 ControleIA : transforme les sorties du réseau (probabilités des gestes + probabilités de DIRECTION du regard) en actions de souris :
     le curseur avance par petits pas dans la direction prédite (gauche / droite / haut / bas), et s'arrête au centre.
@@ -17,7 +18,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from features import para_espectrograma  # noqa: E402
 from dsp import RealtimeProcessor        # noqa: E402
-from normalisation import stats_repos, normaliser  # noqa: E402
+from normalisation import stats_repos, normaliser, PretraitementCausal  # noqa: E402
 
 
 def appliquer_echelle(a, p):
@@ -27,10 +28,13 @@ def appliquer_echelle(a, p):
 
 
 class JanelaTempoReal:
-    def __init__(self, eog_hp, px, ps, pn, rate=500, n=250, norm_repos=False):
+    def __init__(self, eog_hp, px, ps, pn, rate=500, n=250, norm_repos=False, pretrait=None):
         self.n = n
         self.px, self.ps, self.pn = px, ps, pn
         self.norm_repos = norm_repos      # le modèle a été entraîné avec la normalisation par repos (normalisation.py)
+        # pretrait : paramètres du prétraitement causal de l'EOG enregistrés dans le .pt (None = ancien modèle, sans ce prétraitement)
+        self.pre = PretraitementCausal(**pretrait) if pretrait else None
+        self.voie_h_cassee = False        # état de la voie EOG horizontale (mis à jour à chaque fenêtre)
         self.st = None                    # niveaux de repos de CETTE session (calculés par finir_repos)
         self._repos = []                  # fenêtres brutes mises de côté pendant la calibration du repos
         self.proc = RealtimeProcessor(rate, eog_highpass=eog_hp)
@@ -59,22 +63,34 @@ class JanelaTempoReal:
         """À appeler (toutes les 0,1 s) pendant les secondes de repos du début, regard au centre, sans geste."""
         self._repos.append(self.brutes())
 
+    def calibration(self):
+        """True si le modèle a besoin des secondes de repos au démarrage (normalisation par repos et/ou prétraitement causal)."""
+        return self.norm_repos or self.pre is not None
+
     def finir_repos(self):
-        """Calcule les niveaux de repos de la session à partir des fenêtres gardées (même calcul que normalisation.normaliser_base)."""
+        """Calcule les niveaux de repos de la session à partir des fenêtres gardées (même calcul que normalisation.normaliser_base).
+        Puis « rejoue » ces fenêtres de repos dans le prétraitement causal : son historique (médiane de dérive, échelle) démarre
+        ainsi rempli de repos, comme au début d'une session de la base d'entraînement."""
         X = np.stack([a for a, _, _ in self._repos])
         ENV = np.stack([b[:, 2:4].mean(axis=0) for _, b, _ in self._repos])
         NIV = np.stack([c for _, _, c in self._repos])
         self.st = stats_repos(X, ENV, NIV)
+        if self.pre is not None:
+            for niv in NIV:
+                self.pre.fenetre(niv - self.st["niv"] if self.norm_repos else niv)
         return len(self._repos)
 
     def entrees(self):
-        """Entrées du réseau, normalisées avec les paramètres de l'entraînement : (1,4,17,12), (1,250,4), (1,2)."""
+        """Entrées du réseau, normalisées avec les paramètres de l'entraînement : (1,4,17,12), (1,250,4), (1,2).
+        À appeler une fois par fenêtre : si le modèle a un prétraitement causal, chaque appel avance son historique."""
         X, seq, niv = self.brutes()
+        if self.calibration() and self.st is None:
+            raise RuntimeError("calibration du repos non faite (garder_repos / finir_repos)")
         if self.norm_repos:
-            if self.st is None:
-                raise RuntimeError("calibration du repos non faite (garder_repos / finir_repos)")
             Xn, Sn, _, Nn = normaliser(X[None], seq[None], seq[:, 2:4].mean(axis=0)[None], niv[None], self.st)
             X, seq, niv = Xn[0], Sn[0], Nn[0]
+        if self.pre is not None:       # à appeler UNE seule fois par fenêtre (toutes les 0,1 s) : le prétraitement garde un historique
+            niv, seq, self.voie_h_cassee = self.pre.fenetre(niv, seq)
         x = appliquer_echelle(X[None], self.px)
         s = appliquer_echelle(seq[None], self.ps) if self.ps is not None else np.zeros((1, self.n, 4), np.float32)
         n = appliquer_echelle(niv[None], self.pn)

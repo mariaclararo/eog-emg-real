@@ -49,3 +49,84 @@ def normaliser_base(X, SEQ, ENV, NIV, GROUP, REPOS):
         if S2 is not None:
             S2[m] = s
     return X2, S2, E2, N2
+
+
+# =====================================================================================================================
+# PRÉTRAITEMENT CAUSAL DE L'EOG (dérive + échelle + voie horizontale cassée)
+# =====================================================================================================================
+# Pourquoi : d'une session à l'autre, l'EOG a une dérive lente (jusqu'à des centaines de milliers de µV) et une amplitude très
+# différente. Sans correction, le réseau ne voit que cette dérive et pas le regard. Corrections ci-dessous.
+# « Causal » = n'utilise que le PASSÉ de chaque instant : c'est ce que le programme temps réel (mouse_ia.py) peut faire. Le notebook
+# d'entraînement appelle exactement la même classe, fenêtre après fenêtre : entraînement et usage réel reçoivent donc le même signal.
+
+from collections import deque
+
+
+class PretraitementCausal:
+    """À appeler UNE fois par fenêtre (toutes les 0,1 s) avec le niveau moyen de l'EOG (h, v) de la fenêtre, DÉJÀ normalisé par le repos.
+
+    1. Dérive : on retire la MÉDIANE des `fen` dernières secondes (20 s). Le regard change toutes les quelques secondes, la dérive
+       est bien plus lente : la médiane suit la dérive sans effacer le regard (fen > durée d'un regard maintenu, 6 s).
+    2. Échelle : on divise par le percentile 90 de |signal sans dérive| des `fen_ech` dernières secondes (plancher `plancher` µV,
+       pour ne pas amplifier le bruit d'une voie morte). Toutes les sessions arrivent ainsi à peu près à la même échelle.
+    3. Voie horizontale cassée : si l'écart-type du niveau H brut sur les `fen_q` dernières secondes dépasse `seuil_casse` (dérive
+       énorme) ou est inférieur à `seuil_mort` (voie morte), la voie H est mise à 0 (et gauche/droite ne sont pas apprenables).
+       Pas de décision avant `min_q` fenêtres (10 s) d'historique.
+    """
+
+    PARAMS = dict(fen=20.0, fen_ech=300.0, plancher=10.0, fen_q=120.0, seuil_casse=1000.0, seuil_mort=5.0, min_q=100,
+                  pas=0.1, masquer_h=True)
+
+    def __init__(self, **kw):
+        p = dict(self.PARAMS)
+        p.update({k: v for k, v in kw.items() if v is not None})
+        self.params = p
+        w = lambda s: int(round(p[s] / p["pas"]))
+        self.med = [deque(maxlen=w("fen")), deque(maxlen=w("fen"))]          # niveaux récents : médiane = dérive
+        self.ech = [deque(maxlen=w("fen_ech")), deque(maxlen=w("fen_ech"))]  # |niveau sans dérive| récents : échelle
+        self.q = deque(maxlen=w("fen_q"))                                     # niveaux H récents : qualité de la voie
+
+    def fenetre(self, niv, seq=None):
+        """niv (2,) niveau moyen (h, v) ; seq (n,4) séquence de la fenêtre (ou None). Renvoie (niv2, seq2, voie_h_cassee)."""
+        p = self.params
+        niv = np.asarray(niv, dtype=np.float32)
+        d, sc = np.zeros(2, np.float32), np.zeros(2, np.float32)
+        for c in (0, 1):
+            self.med[c].append(float(niv[c]))
+            d[c] = np.median(self.med[c])
+            self.ech[c].append(abs(float(niv[c]) - d[c]))
+            sc[c] = max(float(np.percentile(self.ech[c], 90)), p["plancher"])
+        self.q.append(float(niv[0]))
+        casse = False
+        if len(self.q) >= p["min_q"]:
+            sd = float(np.std(self.q))
+            casse = sd > p["seuil_casse"] or sd < p["seuil_mort"]
+        n2 = (niv - d) / sc
+        s2 = None
+        if seq is not None:
+            s2 = np.array(seq, dtype=np.float32, copy=True)
+            s2[:, :2] = (s2[:, :2] - d) / sc
+        if casse and p["masquer_h"]:
+            n2[0] = 0.0
+            if s2 is not None:
+                s2[:, 0] = 0.0
+        return n2.astype(np.float32), s2, bool(casse)
+
+
+def appliquer_causal_base(SEQ, NIV, GROUP, TEMPS, **kw):
+    """Applique PretraitementCausal à une base entière, session par session, dans l'ordre du temps (même code que le temps réel).
+    Renvoie (SEQ2, NIV2, CASSE) ; CASSE (bool par fenêtre) = voie H déclarée cassée à cet instant."""
+    N2 = np.array(NIV, dtype=np.float32, copy=True)
+    S2 = None if SEQ is None else np.array(SEQ, dtype=np.float32, copy=True)
+    CAS = np.zeros(len(N2), bool)
+    for g in dict.fromkeys(GROUP):
+        idx = np.where(GROUP == g)[0]
+        idx = idx[np.argsort(TEMPS[idx])]
+        pre = PretraitementCausal(**kw)
+        for i in idx:
+            n, s, c = pre.fenetre(NIV[i], None if SEQ is None else SEQ[i])
+            N2[i] = n
+            if S2 is not None:
+                S2[i] = s
+            CAS[i] = c
+    return S2, N2, CAS
